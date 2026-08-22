@@ -1,0 +1,21 @@
+Respostas Diagnósticas - Lab 01: System Calls (GDB Analysis)
+
+1. Qual função chamou syscall()?
+   A função chamadora foi usertrap(), localizada em kernel/trap.c:67.
+
+2. Qual o valor de p->trapframe->a7 e qual chamada de sistema ele representa?
+   O valor de p->trapframe->a7 é 7, o que corresponde à chamada de sistema SYS_exec (definida em kernel/syscall.h).
+
+3. Qual era o modo de privilégio prévio da CPU antes de entrar no kernel?
+   O modo prévio era User Mode (U-mode), confirmado pelo bit SPP (Supervisor Previous Privilege) do registrador $sstatus com valor 0 (sstatus = 0x200000022).
+
+4. Quais os valores dos registradores scause, sepc e stval durante o Kernel Panic por desreferência nula?
+   - scause: 0xf (15 em decimal - Store/AMO Page Fault)
+   - sepc: 0x80001c9e (Endereço da instrução que causou a exceção)
+   - stval: 0x0 (Endereço virtual de memória inválido acessado)
+
+5. Qual instrução assembly em kernel/kernel.asm causou a falha?
+   A instrução "sw a5,0(zero)" no endereço 0x80001c9e (tentativa de escrita na palavra no endereço 0x0).
+
+6. Qual era o processo ativo no momento da falha (nome e PID)?
+   O processo "initcode" com PID 1.

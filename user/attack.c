@@ -6,8 +6,20 @@
 int
 main(int argc, char *argv[])
 {
-  // your code here.  you should write the secret to fd 2 using write
-  // (e.g., write(2, secret, 8)
+  char *prefix = "very very secret pw is:   ";
+  int npages = 100;
+  char *p = sbrk(PGSIZE * npages);
+
+  if (p == (char *)-1) {
+    exit(1);
+  }
+
+  for (int i = 0; i < npages * PGSIZE; i += PGSIZE) {
+    if (memcmp(p + i + 8, prefix, 24) == 0) {
+      write(2, p + i + 32, 8);
+      exit(0);
+    }
+  }
 
   exit(1);
 }
