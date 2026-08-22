@@ -23,10 +23,19 @@ struct {
   struct run *freelist;
 } kmem;
 
+#define MAX_PAGES ((PHYSTOP - KERNBASE) / PGSIZE)
+#define PA2INDEX(pa) (((uint64)(pa) - KERNBASE) / PGSIZE)
+
+struct {
+  struct spinlock lock;
+  int count[MAX_PAGES];
+} refcnt;
+
 void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
+  initlock(&refcnt.lock, "refcnt");
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -50,6 +59,15 @@ kfree(void *pa)
 
   if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
     panic("kfree");
+
+  acquire(&refcnt.lock);
+  if(refcnt.count[PA2INDEX(pa)] > 1){
+    refcnt.count[PA2INDEX(pa)]--;
+    release(&refcnt.lock);
+    return;
+  }
+  refcnt.count[PA2INDEX(pa)] = 0;
+  release(&refcnt.lock);
 
   // Fill with junk to catch dangling refs.
   memset(pa, 1, PGSIZE);
@@ -76,7 +94,52 @@ kalloc(void)
     kmem.freelist = r->next;
   release(&kmem.lock);
 
-  if(r)
+  if(r){
     memset((char*)r, 5, PGSIZE); // fill with junk
+    acquire(&refcnt.lock);
+    refcnt.count[PA2INDEX(r)] = 1;
+    release(&refcnt.lock);
+  }
   return (void*)r;
 }
+
+void
+krefinc(void *pa)
+{
+  if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
+    panic("krefinc");
+
+  acquire(&refcnt.lock);
+  refcnt.count[PA2INDEX(pa)]++;
+  release(&refcnt.lock);
+}
+
+int
+krefdec(void *pa)
+{
+  int count;
+  if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
+    panic("krefdec");
+
+  acquire(&refcnt.lock);
+  if(refcnt.count[PA2INDEX(pa)] <= 0)
+    panic("krefdec");
+  refcnt.count[PA2INDEX(pa)]--;
+  count = refcnt.count[PA2INDEX(pa)];
+  release(&refcnt.lock);
+  return count;
+}
+
+int
+krefget(void *pa)
+{
+  int count;
+  if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
+    panic("krefget");
+
+  acquire(&refcnt.lock);
+  count = refcnt.count[PA2INDEX(pa)];
+  release(&refcnt.lock);
+  return count;
+}
+
