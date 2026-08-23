@@ -17,14 +17,32 @@ static uint32 local_ip = MAKE_IP_ADDR(10, 0, 2, 15);
 // qemu host's ethernet address.
 static uint8 host_mac[ETHADDR_LEN] = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 };
 
-static struct spinlock netlock;
+struct rx_pkt {
+  char *buf;           // original kalloc'd page
+  char *payload;       // pointer to UDP payload within buf
+  int len;             // UDP payload length
+  uint32 src_ip;       // host byte order
+  uint16 src_port;     // host byte order
+  struct rx_pkt *next;
+};
+
+struct sock {
+  struct spinlock lock;
+  int port;
+  int count;           // number of queued packets
+  struct rx_pkt *head;
+  struct rx_pkt *tail;
+  struct sock *next;
+};
+
+static struct sock *sockets = 0;
+static struct spinlock sockets_lock;
 
 void
 netinit(void)
 {
-  initlock(&netlock, "netlock");
+  initlock(&sockets_lock, "sockets_lock");
 }
-
 
 //
 // bind(int port)
@@ -34,11 +52,32 @@ netinit(void)
 uint64
 sys_bind(void)
 {
-  //
-  // Your code here.
-  //
+  int port;
+  argint(0, &port);
 
-  return -1;
+  acquire(&sockets_lock);
+  for(struct sock *s = sockets; s != 0; s = s->next){
+    if(s->port == port){
+      release(&sockets_lock);
+      return -1; // already bound
+    }
+  }
+
+  struct sock *s = (struct sock *)kalloc();
+  if(s == 0){
+    release(&sockets_lock);
+    return -1;
+  }
+  memset(s, 0, PGSIZE);
+  initlock(&s->lock, "sock");
+  s->port = port;
+  s->count = 0;
+  s->head = s->tail = 0;
+  s->next = sockets;
+  sockets = s;
+
+  release(&sockets_lock);
+  return 0;
 }
 
 //
@@ -49,10 +88,31 @@ sys_bind(void)
 uint64
 sys_unbind(void)
 {
-  //
-  // Optional: Your code here.
-  //
+  int port;
+  argint(0, &port);
 
+  acquire(&sockets_lock);
+  struct sock **pp = &sockets;
+  while(*pp != 0){
+    struct sock *s = *pp;
+    if(s->port == port){
+      *pp = s->next;
+      release(&sockets_lock);
+
+      acquire(&s->lock);
+      struct rx_pkt *p = s->head;
+      while(p != 0){
+        struct rx_pkt *next = p->next;
+        kfree(p->buf);
+        p = next;
+      }
+      release(&s->lock);
+      kfree(s);
+      return 0;
+    }
+    pp = &s->next;
+  }
+  release(&sockets_lock);
   return 0;
 }
 
@@ -74,10 +134,58 @@ sys_unbind(void)
 uint64
 sys_recv(void)
 {
-  //
-  // Your code here.
-  //
-  return -1;
+  int dport;
+  uint64 src_addr, sport_addr, buf_addr;
+  int maxlen;
+
+  argint(0, &dport);
+  argaddr(1, &src_addr);
+  argaddr(2, &sport_addr);
+  argaddr(3, &buf_addr);
+  argint(4, &maxlen);
+
+  acquire(&sockets_lock);
+  struct sock *s = 0;
+  for(struct sock *cur = sockets; cur != 0; cur = cur->next){
+    if(cur->port == dport){
+      s = cur;
+      break;
+    }
+  }
+  release(&sockets_lock);
+
+  if(s == 0)
+    return -1;
+
+  acquire(&s->lock);
+  while(s->head == 0){
+    if(killed(myproc())){
+      release(&s->lock);
+      return -1;
+    }
+    sleep(s, &s->lock);
+  }
+
+  struct rx_pkt *pkt = s->head;
+  s->head = pkt->next;
+  if(s->head == 0)
+    s->tail = 0;
+  s->count--;
+
+  release(&s->lock);
+
+  struct proc *p = myproc();
+  int copylen = pkt->len < maxlen ? pkt->len : maxlen;
+
+  if(copyout(p->pagetable, buf_addr, pkt->payload, copylen) < 0 ||
+     copyout(p->pagetable, src_addr, (char *)&pkt->src_ip, sizeof(uint32)) < 0 ||
+     copyout(p->pagetable, sport_addr, (char *)&pkt->src_port, sizeof(uint16)) < 0){
+    kfree(pkt->buf);
+    return -1;
+  }
+
+  kfree(pkt->buf);
+  return copylen;
 }
 
 // This code is lifted from FreeBSD's ping.c, and is copyright by the Regents
@@ -188,10 +296,74 @@ ip_rx(char *buf, int len)
     printf("ip_rx: received an IP packet\n");
   seen_ip = 1;
 
-  //
-  // Your code here.
-  //
-  
+  if(len < sizeof(struct eth) + sizeof(struct ip) + sizeof(struct udp)){
+    kfree(buf);
+    return;
+  }
+
+  struct eth *eth = (struct eth *)buf;
+  struct ip *ip = (struct ip *)(eth + 1);
+
+  if(ip->ip_p != IPPROTO_UDP){
+    kfree(buf);
+    return;
+  }
+
+  struct udp *udp = (struct udp *)(ip + 1);
+  uint16 dport = ntohs(udp->dport);
+  uint16 sport = ntohs(udp->sport);
+  uint32 src_ip = ntohl(ip->ip_src);
+  uint16 ulen = ntohs(udp->ulen);
+
+  if(ulen < sizeof(struct udp) || len < sizeof(struct eth) + sizeof(struct ip) + ulen){
+    kfree(buf);
+    return;
+  }
+
+  int payload_len = ulen - sizeof(struct udp);
+  char *payload = (char *)(udp + 1);
+
+  acquire(&sockets_lock);
+  struct sock *s = 0;
+  for(struct sock *cur = sockets; cur != 0; cur = cur->next){
+    if(cur->port == dport){
+      s = cur;
+      break;
+    }
+  }
+  release(&sockets_lock);
+
+  if(s == 0){
+    kfree(buf);
+    return;
+  }
+
+  acquire(&s->lock);
+  if(s->count >= 16){
+    release(&s->lock);
+    kfree(buf);
+    return;
+  }
+
+  struct rx_pkt *pkt = (struct rx_pkt *)(buf + PGSIZE - sizeof(struct rx_pkt));
+
+  pkt->buf = buf;
+  pkt->payload = payload;
+  pkt->len = payload_len;
+  pkt->src_ip = src_ip;
+  pkt->src_port = sport;
+  pkt->next = 0;
+
+  if(s->tail != 0){
+    s->tail->next = pkt;
+  } else {
+    s->head = pkt;
+  }
+  s->tail = pkt;
+  s->count++;
+
+  wakeup(s);
+  release(&s->lock);
 }
 
 //

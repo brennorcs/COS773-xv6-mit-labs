@@ -18,7 +18,8 @@ static char *rx_bufs[RX_RING_SIZE];
 // remember where the e1000's registers live.
 static volatile uint32 *regs;
 
-struct spinlock e1000_lock;
+struct spinlock e1000_lock_tx;
+struct spinlock e1000_lock_rx;
 
 // called by pci_init().
 // xregs is the memory address at which the
@@ -28,7 +29,8 @@ e1000_init(uint32 *xregs)
 {
   int i;
 
-  initlock(&e1000_lock, "e1000");
+  initlock(&e1000_lock_tx, "e1000_tx");
+  initlock(&e1000_lock_rx, "e1000_rx");
 
   regs = xregs;
 
@@ -94,28 +96,66 @@ e1000_init(uint32 *xregs)
 int
 e1000_transmit(char *buf, int len)
 {
-  //
-  // Your code here.
-  //
-  // buf contains an ethernet frame; program it into
-  // the TX descriptor ring so that the e1000 sends it. Stash
-  // a pointer so that it can be freed after send completes.
-  //
+  acquire(&e1000_lock_tx);
 
-  
+  for (int i = 0; i < TX_RING_SIZE; i++) {
+    if (tx_bufs[i] != 0 && (tx_ring[i].status & E1000_TXD_STAT_DD)) {
+      kfree(tx_bufs[i]);
+      tx_bufs[i] = 0;
+    }
+  }
+
+  uint32 index = regs[E1000_TDT];
+
+  if ((tx_ring[index].status & E1000_TXD_STAT_DD) == 0) {
+    release(&e1000_lock_tx);
+    return -1;
+  }
+
+  if (tx_bufs[index] != 0) {
+    kfree(tx_bufs[index]);
+    tx_bufs[index] = 0;
+  }
+
+  tx_ring[index].addr = (uint64)buf;
+  tx_ring[index].length = len;
+  tx_ring[index].cmd = E1000_TXD_CMD_EOP | E1000_TXD_CMD_RS;
+  tx_ring[index].status = 0;
+  tx_bufs[index] = buf;
+
+  regs[E1000_TDT] = (index + 1) % TX_RING_SIZE;
+
+  release(&e1000_lock_tx);
   return 0;
 }
 
 static void
 e1000_recv(void)
 {
-  //
-  // Your code here.
-  //
-  // Check for packets that have arrived from the e1000
-  // Create and deliver a buf for each packet (using net_rx()).
-  //
+  acquire(&e1000_lock_rx);
 
+  uint32 index = (regs[E1000_RDT] + 1) % RX_RING_SIZE;
+
+  while ((rx_ring[index].status & E1000_RXD_STAT_DD) != 0) {
+    char *buf = rx_bufs[index];
+    char *new_buf = kalloc();
+
+    if (new_buf != 0) {
+      rx_bufs[index] = new_buf;
+      rx_ring[index].addr = (uint64)new_buf;
+      rx_ring[index].status = 0;
+      regs[E1000_RDT] = index;
+
+      net_rx(buf, rx_ring[index].length);
+    } else {
+      rx_ring[index].status = 0;
+      regs[E1000_RDT] = index;
+    }
+
+    index = (index + 1) % RX_RING_SIZE;
+  }
+
+  release(&e1000_lock_rx);
 }
 
 void
@@ -125,6 +165,15 @@ e1000_intr(void)
   // without this the e1000 won't raise any
   // further interrupts.
   regs[E1000_ICR] = 0xffffffff;
+
+  acquire(&e1000_lock_tx);
+  for (int i = 0; i < TX_RING_SIZE; i++) {
+    if (tx_bufs[i] != 0 && (tx_ring[i].status & E1000_TXD_STAT_DD)) {
+      kfree(tx_bufs[i]);
+      tx_bufs[i] = 0;
+    }
+  }
+  release(&e1000_lock_tx);
 
   e1000_recv();
 }
