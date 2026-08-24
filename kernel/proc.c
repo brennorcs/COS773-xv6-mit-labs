@@ -146,6 +146,8 @@ found:
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
 
+  memset(p->vmas, 0, sizeof(p->vmas));
+
   return p;
 }
 
@@ -155,6 +157,7 @@ found:
 static void
 freeproc(struct proc *p)
 {
+  vma_exit(p);
   if(p->trapframe)
     kfree((void*)p->trapframe);
   p->trapframe = 0;
@@ -163,6 +166,7 @@ freeproc(struct proc *p)
   p->pagetable = 0;
   p->sz = 0;
   p->pid = 0;
+  memset(p->vmas, 0, sizeof(p->vmas));
   p->parent = 0;
   p->name[0] = 0;
   p->chan = 0;
@@ -308,6 +312,34 @@ fork(void)
       np->ofile[i] = filedup(p->ofile[i]);
   np->cwd = idup(p->cwd);
 
+  for(i = 0; i < NVMA; i++){
+    if(p->vmas[i].valid){
+      np->vmas[i] = p->vmas[i];
+      filedup(np->vmas[i].file);
+      for(uint64 a = p->vmas[i].addr; a < p->vmas[i].addr + p->vmas[i].len; a += PGSIZE){
+        if(a >= MAXVA)
+          continue;
+        pte_t *pte = walk(p->pagetable, a, 0);
+        if(pte && (*pte & PTE_V)){
+          char *mem = kalloc();
+          if(mem == 0){
+            freeproc(np);
+            release(&np->lock);
+            return -1;
+          }
+          memmove(mem, (char*)PTE2PA(*pte), PGSIZE);
+          int flags = PTE_FLAGS(*pte) & ~PTE_V;
+          if(mappages(np->pagetable, a, PGSIZE, (uint64)mem, flags) < 0){
+            kfree(mem);
+            freeproc(np);
+            release(&np->lock);
+            return -1;
+          }
+        }
+      }
+    }
+  }
+
   safestrcpy(np->name, p->name, sizeof(p->name));
 
   pid = np->pid;
@@ -350,6 +382,8 @@ exit(int status)
 
   if(p == initproc)
     panic("init exiting");
+
+  vma_exit(p);
 
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){

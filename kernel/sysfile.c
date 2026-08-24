@@ -15,6 +15,7 @@
 #include "sleeplock.h"
 #include "file.h"
 #include "fcntl.h"
+#include "memlayout.h"
 
 // Fetch the nth word-sized system call argument as a file descriptor
 // and return both the descriptor and the corresponding struct file.
@@ -502,4 +503,250 @@ sys_pipe(void)
     return -1;
   }
   return 0;
+}
+
+uint64
+sys_mmap(void)
+{
+  uint64 addr, len, off;
+  int prot, flags, fd;
+  struct proc *p = myproc();
+
+  argaddr(0, &addr);
+  argaddr(1, &len);
+  argint(2, &prot);
+  argint(3, &flags);
+  argint(4, &fd);
+  argaddr(5, &off);
+
+  if(len <= 0)
+    return (uint64)-1;
+
+  if(fd < 0 || fd >= NOFILE)
+    return (uint64)-1;
+
+  struct file *f = p->ofile[fd];
+  if(f == 0)
+    return (uint64)-1;
+
+  if((flags & MAP_SHARED) && (prot & PROT_WRITE) && !f->writable)
+    return (uint64)-1;
+
+  if((prot & PROT_READ) && !f->readable)
+    return (uint64)-1;
+
+  int slot = -1;
+  for(int i = 0; i < NVMA; i++){
+    if(!p->vmas[i].valid){
+      slot = i;
+      break;
+    }
+  }
+  if(slot == -1)
+    return (uint64)-1;
+
+  uint64 rlen = PGROUNDUP(len);
+  uint64 va = TRAPFRAME - rlen;
+
+  while(1){
+    int overlap = 0;
+    for(int i = 0; i < NVMA; i++){
+      if(p->vmas[i].valid){
+        uint64 vstart = p->vmas[i].addr;
+        uint64 vend = p->vmas[i].addr + PGROUNDUP(p->vmas[i].len);
+        if(va < vend && vstart < va + rlen){
+          va = vstart - rlen;
+          overlap = 1;
+          break;
+        }
+      }
+    }
+    if(!overlap)
+      break;
+  }
+
+  if(va < p->sz)
+    return (uint64)-1;
+
+  p->vmas[slot].valid = 1;
+  p->vmas[slot].addr = va;
+  p->vmas[slot].len = len;
+  p->vmas[slot].prot = prot;
+  p->vmas[slot].flags = flags;
+  p->vmas[slot].file = filedup(f);
+  p->vmas[slot].offset = off;
+
+  return va;
+}
+
+uint64
+sys_munmap(void)
+{
+  uint64 addr, len;
+  struct proc *p = myproc();
+
+  argaddr(0, &addr);
+  argaddr(1, &len);
+
+  if((addr % PGSIZE) != 0 || len <= 0)
+    return -1;
+
+  struct vma *v = 0;
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].valid && addr >= p->vmas[i].addr && addr < p->vmas[i].addr + p->vmas[i].len){
+      v = &p->vmas[i];
+      break;
+    }
+  }
+
+  if(v == 0)
+    return -1;
+
+  if(addr + len > v->addr + v->len)
+    return -1;
+
+  for(uint64 a = addr; a < addr + len; a += PGSIZE){
+    if(a >= MAXVA)
+      continue;
+    pte_t *pte = walk(p->pagetable, a, 0);
+    if(pte && (*pte & PTE_V)){
+      if((v->flags & MAP_SHARED) && (*pte & PTE_D)){
+        uint64 off = v->offset + (a - v->addr);
+        uint64 pa = PTE2PA(*pte);
+        ilock(v->file->ip);
+        uint size = v->file->ip->size;
+        iunlock(v->file->ip);
+        if(off < size){
+          uint n = size - off;
+          if(n > PGSIZE) n = PGSIZE;
+          int max = ((MAXOPBLOCKS - 1 - 1 - 2) / 2) * BSIZE;
+          uint written = 0;
+          while(written < n){
+            uint n1 = n - written;
+            if(n1 > max) n1 = max;
+            begin_op();
+            ilock(v->file->ip);
+            writei(v->file->ip, 0, pa + written, off + written, n1);
+            iunlock(v->file->ip);
+            end_op();
+            written += n1;
+          }
+        }
+      }
+      uvmunmap(p->pagetable, a, 1, 1);
+    }
+  }
+
+  if(addr == v->addr){
+    v->addr += len;
+    v->offset += len;
+    v->len -= len;
+  } else if(addr + len == v->addr + v->len){
+    v->len -= len;
+  } else {
+    v->len -= len;
+  }
+
+  if(v->len == 0){
+    fileclose(v->file);
+    v->valid = 0;
+  }
+
+  return 0;
+}
+
+int
+vma_handle_page_fault(struct proc *p, uint64 va, uint64 scause)
+{
+  if(va >= MAXVA)
+    return -1;
+
+  struct vma *v = 0;
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].valid && va >= p->vmas[i].addr && va < p->vmas[i].addr + p->vmas[i].len){
+      v = &p->vmas[i];
+      break;
+    }
+  }
+
+  if(v == 0)
+    return -1;
+
+  if(scause == 15 && !(v->prot & PROT_WRITE))
+    return -1;
+  if(scause == 13 && !(v->prot & PROT_READ))
+    return -1;
+  if(scause == 12 && !(v->prot & PROT_EXEC))
+    return -1;
+
+  uint64 page_va = PGROUNDDOWN(va);
+  pte_t *pte = walk(p->pagetable, page_va, 0);
+  if(pte && (*pte & PTE_V))
+    return 0;
+
+  char *pa = kalloc();
+  if(pa == 0)
+    return -1;
+
+  memset(pa, 0, PGSIZE);
+
+  uint64 file_off = v->offset + (page_va - v->addr);
+  ilock(v->file->ip);
+  readi(v->file->ip, 0, (uint64)pa, file_off, PGSIZE);
+  iunlock(v->file->ip);
+
+  int perm = PTE_U;
+  if(v->prot & PROT_READ) perm |= PTE_R;
+  if(v->prot & PROT_WRITE) perm |= PTE_W;
+  if(v->prot & PROT_EXEC) perm |= PTE_X;
+
+  if(mappages(p->pagetable, page_va, PGSIZE, (uint64)pa, perm) < 0){
+    kfree(pa);
+    return -1;
+  }
+
+  return 0;
+}
+
+void
+vma_exit(struct proc *p)
+{
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].valid){
+      struct vma *v = &p->vmas[i];
+      for(uint64 a = v->addr; a < v->addr + v->len; a += PGSIZE){
+        if(a >= MAXVA)
+          continue;
+        pte_t *pte = walk(p->pagetable, a, 0);
+        if(pte && (*pte & PTE_V)){
+          if((v->flags & MAP_SHARED) && (*pte & PTE_D)){
+            uint64 off = v->offset + (a - v->addr);
+            uint64 pa = PTE2PA(*pte);
+            ilock(v->file->ip);
+            uint size = v->file->ip->size;
+            iunlock(v->file->ip);
+            if(off < size){
+              uint n = size - off;
+              if(n > PGSIZE) n = PGSIZE;
+              int max = ((MAXOPBLOCKS - 1 - 1 - 2) / 2) * BSIZE;
+              uint written = 0;
+              while(written < n){
+                uint n1 = n - written;
+                if(n1 > max) n1 = max;
+                begin_op();
+                ilock(v->file->ip);
+                writei(v->file->ip, 0, pa + written, off + written, n1);
+                iunlock(v->file->ip);
+                end_op();
+                written += n1;
+              }
+            }
+          }
+          uvmunmap(p->pagetable, a, 1, 1);
+        }
+      }
+      fileclose(v->file);
+      v->valid = 0;
+    }
+  }
 }
